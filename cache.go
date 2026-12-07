@@ -21,10 +21,28 @@ type cache struct {
 	cache            map[interface{}]*list.Element
 	toExpire         skl.SkipList //维护过期时间到key的映射
 	noLock           bool
+	clock            Clock
 }
 
 // Option is a functional option for configuring the cache
 type Option func(*cache)
+
+// Clock supplies the current time used for entry expiration.
+// NewCache uses the system clock unless WithClock is provided.
+type Clock interface {
+	Now() time.Time
+}
+
+type systemClock struct{}
+
+func (systemClock) Now() time.Time { return time.Now() }
+
+// WithClock sets the time source used for expiration checks.
+func WithClock(clock Clock) Option {
+	return func(c *cache) {
+		c.clock = clock
+	}
+}
 
 // WithNoLock disables internal locking so that locks can be managed externally
 func WithNoLock() Option {
@@ -106,10 +124,15 @@ func NewCache(maxEntries int, opts ...Option) Cache {
 		closeCh:    make(chan struct{}),
 		ll:         list.New(),
 		cache:      make(map[interface{}]*list.Element),
-		toExpire:   skl.NewSkipList()}
+		toExpire:   skl.NewSkipList(),
+		clock:      systemClock{},
+	}
 
 	for _, opt := range opts {
 		opt(c)
+	}
+	if c.clock == nil {
+		panic("clock cannot be nil")
 	}
 
 	if c.noLock && c.gcIntervalSecond > 0 {
@@ -128,8 +151,12 @@ func (c *cache) GCLocked() {
 	c.gcLocked()
 }
 
+func (c *cache) nowSeconds() int64 {
+	return c.clock.Now().Unix()
+}
+
 func (c *cache) gcLocked() {
-	nowSecond := time.Now().Unix()
+	nowSecond := c.nowSeconds()
 	for {
 		timeoutTS, expireValues, ok := c.toExpire.Head()
 		if !ok || timeoutTS > nowSecond {
@@ -188,7 +215,7 @@ func (c *cache) addLocked(key Key, value interface{}, expireSeconds int) (new bo
 		panic("expireSeconds < 0")
 	}
 
-	nowSeconds := time.Now().Unix()
+	nowSeconds := c.nowSeconds()
 	var oldTimeoutTS, timeoutTS int64
 	if expireSeconds > 0 {
 		timeoutTS = int64(expireSeconds) + nowSeconds
@@ -259,7 +286,7 @@ func (c *cache) RGet(key Key) (value interface{}, ok bool) {
 		if timeoutTS == 0 {
 			return ele.Value.(*entry).value, true
 		}
-		if timeoutTS >= time.Now().Unix() {
+		if timeoutTS >= c.nowSeconds() {
 			return ele.Value.(*entry).value, true
 		}
 	}
@@ -273,7 +300,7 @@ func (c *cache) getLocked(key Key) (value interface{}, ok bool) {
 			c.ll.MoveToFront(ele)
 			return ele.Value.(*entry).value, true
 		}
-		if timeoutTS >= time.Now().Unix() {
+		if timeoutTS >= c.nowSeconds() {
 			c.ll.MoveToFront(ele)
 			return ele.Value.(*entry).value, true
 		}
@@ -300,7 +327,7 @@ func (c *cache) Remove(key Key) {
 }
 
 func (c *cache) Range(funcLocked func(key Key, value interface{}, expireTime int64) bool) {
-	now := time.Now().Unix()
+	now := c.nowSeconds()
 
 	c.lock()
 	defer c.unlock()
@@ -322,7 +349,7 @@ func (c *cache) Range(funcLocked func(key Key, value interface{}, expireTime int
 }
 
 func (c *cache) Reverse(funcLocked func(key Key, value interface{}, expireTime int64) bool) {
-	now := time.Now().Unix()
+	now := c.nowSeconds()
 
 	c.lock()
 	defer c.unlock()
@@ -350,7 +377,7 @@ func (c *cache) removeLocked(key Key) {
 }
 func (c *cache) remove1ExpiredOrOldest() {
 	timeoutTS, expireValues, ok := c.toExpire.Head()
-	if !ok || timeoutTS > time.Now().Unix() {
+	if !ok || timeoutTS > c.nowSeconds() {
 		// 没有过期的key，按LRU来淘汰
 		ele := c.ll.Back()
 		if ele != nil {
