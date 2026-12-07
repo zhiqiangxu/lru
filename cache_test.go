@@ -2,16 +2,35 @@ package lru
 
 import (
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
 	"gotest.tools/assert"
 )
 
+type manualClock struct {
+	mu  sync.RWMutex
+	now time.Time
+}
+
+func (c *manualClock) Now() time.Time {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.now
+}
+
+func (c *manualClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
 func TestLRUCache(t *testing.T) {
+	clock := &manualClock{now: time.Unix(1000000, 0)}
 
 	// without active gc
-	c := NewCache(100)
+	c := NewCache(100, WithClock(clock))
 	ret := c.Add("k1", "v1", 0)
 	assert.Assert(t, c.Len() == 1 && ret)
 	ret = c.Add("k1", "v1", 0)
@@ -20,7 +39,7 @@ func TestLRUCache(t *testing.T) {
 	assert.Assert(t, c.Len() == 2)
 	ret = c.Add("k2", "v2", 1)
 	assert.Assert(t, !ret)
-	time.Sleep(time.Second * 2)
+	clock.Advance(2 * time.Second)
 	_, ok := c.Get("k2")
 	assert.Assert(t, !ok && c.Len() == 2)
 	ret = c.Add("k2", "v2", 1)
